@@ -57,6 +57,7 @@ use std::{
     collections::HashSet,
     io::ErrorKind::WouldBlock,
     ops::{Deref, DerefMut},
+    path::PathBuf,
     time::{self, Duration, Instant},
 };
 
@@ -84,6 +85,94 @@ struct Screenshot {
     sid: String,
     tx: Sender,
     restore_vram: bool,
+}
+
+struct VideoPipelineMetrics {
+    path: Option<PathBuf>,
+    window_started: Instant,
+    iterations: usize,
+    changed_frames: usize,
+    capture: Duration,
+    convert: Duration,
+    encode_and_send: Duration,
+    acknowledgement: Duration,
+    active_loop: Duration,
+}
+
+impl VideoPipelineMetrics {
+    fn new() -> Self {
+        Self {
+            path: std::env::var_os("OMNI_SUBNETDESK_PIPELINE_METRICS").map(PathBuf::from),
+            window_started: Instant::now(),
+            iterations: 0,
+            changed_frames: 0,
+            capture: Duration::ZERO,
+            convert: Duration::ZERO,
+            encode_and_send: Duration::ZERO,
+            acknowledgement: Duration::ZERO,
+            active_loop: Duration::ZERO,
+        }
+    }
+
+    fn record(
+        &mut self,
+        changed: bool,
+        capture: Duration,
+        convert: Duration,
+        encode_and_send: Duration,
+        acknowledgement: Duration,
+        active_loop: Duration,
+    ) {
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+
+        self.iterations += 1;
+        self.changed_frames += usize::from(changed);
+        self.capture += capture;
+        self.convert += convert;
+        self.encode_and_send += encode_and_send;
+        self.acknowledgement += acknowledgement;
+        self.active_loop += active_loop;
+
+        let window = self.window_started.elapsed();
+        if window < Duration::from_secs(3) {
+            return;
+        }
+
+        let iteration_count = self.iterations.max(1);
+        let changed_count = self.changed_frames.max(1);
+        let milliseconds =
+            |duration: Duration, count: usize| duration.as_secs_f64() * 1_000.0 / count as f64;
+        let payload = format!(
+            concat!(
+                "{{\"window_seconds\":{:.3},\"iterations\":{},\"changed_frames\":{},",
+                "\"changed_fps\":{:.3},\"capture_ms\":{:.3},\"convert_ms\":{:.3},",
+                "\"encode_send_ms\":{:.3},\"ack_ms\":{:.3},\"active_loop_ms\":{:.3}}}"
+            ),
+            window.as_secs_f64(),
+            self.iterations,
+            self.changed_frames,
+            self.changed_frames as f64 / window.as_secs_f64(),
+            milliseconds(self.capture, iteration_count),
+            milliseconds(self.convert, changed_count),
+            milliseconds(self.encode_and_send, changed_count),
+            milliseconds(self.acknowledgement, iteration_count),
+            milliseconds(self.active_loop, iteration_count),
+        );
+        if let Err(err) = std::fs::write(path, payload) {
+            log::warn!("failed to write video pipeline metrics to {path:?}: {err}");
+        }
+
+        self.window_started = Instant::now();
+        self.iterations = 0;
+        self.changed_frames = 0;
+        self.capture = Duration::ZERO;
+        self.convert = Duration::ZERO;
+        self.encode_and_send = Duration::ZERO;
+        self.acknowledgement = Duration::ZERO;
+        self.active_loop = Duration::ZERO;
+    }
 }
 
 #[inline]
@@ -655,8 +744,13 @@ fn run(vs: VideoService) -> ResultType<()> {
     let capture_width = c.width;
     let capture_height = c.height;
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+    let mut pipeline_metrics = VideoPipelineMetrics::new();
 
     while sp.ok() {
+        let iteration_started = Instant::now();
+        let mut changed_frame = false;
+        let mut conversion_elapsed = Duration::ZERO;
+        let mut encode_and_send_elapsed = Duration::ZERO;
         #[cfg(windows)]
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
         check_qos(
@@ -721,10 +815,14 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
-        let res = match c.frame(spf) {
+        let capture_started = Instant::now();
+        let capture_result = c.frame(spf);
+        let capture_elapsed = capture_started.elapsed();
+        let res = match capture_result {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
+                    changed_frame = true;
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
@@ -772,7 +870,10 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
 
+                    let conversion_started = Instant::now();
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    conversion_elapsed = conversion_started.elapsed();
+                    let encode_and_send_started = Instant::now();
                     let send_conn_ids = handle_one_frame(
                         display_idx,
                         &sp,
@@ -785,6 +886,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         capture_width,
                         capture_height,
                     )?;
+                    encode_and_send_elapsed = encode_and_send_started.elapsed();
                     frame_controller.set_send(now, send_conn_ids);
                     send_counter += 1;
                 }
@@ -872,6 +974,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
         }
 
+        let acknowledgement_started = Instant::now();
         let mut fetched_conn_ids = HashSet::new();
         let timeout_millis = 3_000u64;
         let wait_begin = Instant::now();
@@ -886,6 +989,15 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
         }
         DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
+        let acknowledgement_elapsed = acknowledgement_started.elapsed();
+        pipeline_metrics.record(
+            changed_frame,
+            capture_elapsed,
+            conversion_elapsed,
+            encode_and_send_elapsed,
+            acknowledgement_elapsed,
+            iteration_started.elapsed(),
+        );
 
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)

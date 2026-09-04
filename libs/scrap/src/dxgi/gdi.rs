@@ -47,10 +47,13 @@ impl CapturerGDI {
             return Err(format!("Failed to get monitor information of: {:?}", m).into());
         }
         */
+        if name.is_empty() {
+            return Err("Empty display name".into());
+        }
+        if width <= 0 || height <= 0 {
+            return Err("Invalid Windows display dimensions".into());
+        }
         unsafe {
-            if name.is_empty() {
-                return Err("Empty display name".into());
-            }
             let screen_dc = CreateDCW(&name[0], 0 as _, 0 as _, 0 as _);
             if screen_dc.is_null() {
                 return Err("Failed to create dc from monitor name".into());
@@ -103,67 +106,53 @@ impl CapturerGDI {
             if res == 0 {
                 return Err("Failed to copy screen to Windows buffer".into());
             }
-
-            let stride = self.width * PIXEL_WIDTH;
-            let size: usize = (stride * self.height) as usize;
-            let mut data1: Vec<u8> = Vec::with_capacity(size);
-            data1.set_len(size);
+            let size = (self.width as usize)
+                .checked_mul(self.height as usize)
+                .and_then(|pixels| pixels.checked_mul(PIXEL_WIDTH as usize))
+                .ok_or("Windows display dimensions overflow the capture buffer")?;
             data.resize(size, 0);
 
-            let mut bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as _,
-                    biWidth: self.width as _,
-                    biHeight: self.height as _,
-                    biPlanes: 1,
-                    biBitCount: (8 * PIXEL_WIDTH) as _,
-                    biCompression: BI_RGB,
-                    biSizeImage: (self.width * self.height * PIXEL_WIDTH) as _,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [RGBQUAD {
-                    rgbBlue: 0,
-                    rgbGreen: 0,
-                    rgbRed: 0,
-                    rgbReserved: 0,
-                }],
-            };
-
-            // copy bits into Vec
+            let mut bmi = bitmap_info(self.width, self.height);
             let res = GetDIBits(
                 self.dc,
                 self.bmp,
                 0,
                 self.height as _,
-                &mut data[0] as *mut u8 as _,
-                &mut bmi as _,
+                data.as_mut_ptr() as _,
+                &mut bmi,
                 DIB_RGB_COLORS,
             );
             if res == 0 {
                 return Err("GetDIBits failed".into());
             }
-            crate::common::ARGBMirror(
-                data.as_ptr(),
-                stride,
-                data1.as_mut_ptr(),
-                stride,
-                self.width,
-                self.height,
-            );
-            crate::common::ARGBRotate(
-                data1.as_ptr(),
-                stride,
-                data.as_mut_ptr(),
-                stride,
-                self.width,
-                self.height,
-                crate::RotationMode::kRotate180,
-            );
             Ok(())
         }
+    }
+}
+
+fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as _,
+            biWidth: width,
+            // The DIB section is top-down, so neither capture nor encode needs
+            // a full-frame mirror/rotation pass.
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: (8 * PIXEL_WIDTH) as _,
+            biCompression: BI_RGB,
+            biSizeImage: (width * height * PIXEL_WIDTH) as _,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [RGBQUAD {
+            rgbBlue: 0,
+            rgbGreen: 0,
+            rgbRed: 0,
+            rgbReserved: 0,
+        }],
     }
 }
 

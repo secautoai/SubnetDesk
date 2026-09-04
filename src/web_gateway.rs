@@ -206,15 +206,49 @@ fn write_runtime_status(state: &str, endpoints: &[String], last_error: &str) -> 
     };
     let path = runtime_status_path();
     let bytes = serde_json::to_vec(&status).context("Failed to encode Web runtime status")?;
-    let temp_path = path.with_extension("json.tmp");
+    // The Windows service may briefly hand the interactive desktop from one
+    // `--server` process to another during logon.  A process-unique temporary
+    // name keeps those overlapping writers from truncating or renaming each
+    // other's status update.
+    let temp_path = path.with_extension(format!("json.{}.tmp", std::process::id()));
     write_private_file(&temp_path, &bytes)?;
     #[cfg(windows)]
-    if path.exists() {
-        fs::remove_file(&path)
-            .with_context(|| format!("Failed to replace Web runtime status {}", path.display()))?;
+    {
+        // `std::fs::rename` does not replace an existing file on Windows.  A
+        // second server can publish between remove and rename, so retry the
+        // small replacement window.  Runtime status is advisory; the Web
+        // listener must never depend on winning this race.
+        let mut last_error = None;
+        for _ in 0..8 {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    last_error = Some(err);
+                    std::thread::yield_now();
+                    continue;
+                }
+            }
+            match fs::rename(&temp_path, &path) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_error = Some(err);
+                    std::thread::yield_now();
+                }
+            }
+        }
+        let _ = fs::remove_file(&temp_path);
+        return Err(last_error
+            .unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::Other, "runtime status replacement did not run")
+            }))
+        .with_context(|| format!("Failed to publish Web runtime status {}", path.display()));
     }
-    fs::rename(&temp_path, &path)
-        .with_context(|| format!("Failed to publish Web runtime status {}", path.display()))
+    #[cfg(not(windows))]
+    {
+        fs::rename(&temp_path, &path)
+            .with_context(|| format!("Failed to publish Web runtime status {}", path.display()))
+    }
 }
 
 pub(crate) fn record_start_failure(error: &str) {
@@ -1539,7 +1573,12 @@ pub async fn bind(
             format!("https://{host}:{port}")
         })
         .collect::<Vec<_>>();
-    write_runtime_status("listening", &endpoints, "")?;
+    if let Err(err) = write_runtime_status("listening", &endpoints, "") {
+        // The listener sockets are already bound.  Status publication is
+        // observability only and must not tear down an otherwise healthy Web
+        // gateway during a Windows logon/server handoff.
+        log::debug!("Failed to publish initial Web runtime status: {err}");
+    }
 
     let mut handles = Vec::with_capacity(listeners.len() + 1);
     let connection_limiter =

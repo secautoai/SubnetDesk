@@ -17,6 +17,23 @@ g_indent_unit = "\t"
 g_version = ""
 g_build_date = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
 
+
+def is_filesystem_metadata(file_path):
+    """Ignore macOS resource-fork sidecars copied into Windows build trees."""
+    path = Path(file_path)
+    return (
+        path.name == ".DS_Store"
+        or path.name.startswith("._")
+        or "__MACOSX" in path.parts
+    )
+
+
+def purge_filesystem_metadata(root):
+    """Remove sidecars that WiX/MSBuild would otherwise auto-include."""
+    for file_path in Path(root).glob("**/*"):
+        if is_filesystem_metadata(file_path) and (file_path.is_file() or file_path.is_symlink()):
+            file_path.unlink()
+
 # Replace the following links with your own in the custom arp properties.
 # https://learn.microsoft.com/en-us/windows/win32/msi/property-reference
 g_arpsystemcomponent = {
@@ -116,7 +133,7 @@ def insert_components_between_tags(lines, index_start, app_name, dist_dir):
     path = Path(dist_dir)
     idx = 1
     for file_path in path.glob("**/*"):
-        if file_path.is_file():
+        if file_path.is_file() and not is_filesystem_metadata(file_path):
             if file_path.name.lower() == f"{app_name}.exe".lower():
                 continue
 
@@ -182,6 +199,8 @@ def gen_pre_vars(args, dist_dir):
 def replace_app_name_in_langs(app_name):
     langs_dir = Path(sys.argv[0]).parent.joinpath("Package/Language")
     for file_path in langs_dir.glob("*.wxl"):
+        if is_filesystem_metadata(file_path):
+            continue
         with open(file_path, "r", encoding="utf-8") as f:
             lines = f.readlines()
         for i, line in enumerate(lines):
@@ -192,6 +211,8 @@ def replace_app_name_in_langs(app_name):
 def replace_app_name_in_custom_actions(app_name):
     custion_actions_dir = Path(sys.argv[0]).parent.joinpath("CustomActions")
     for file_path in chain(custion_actions_dir.glob("*.cpp"), custion_actions_dir.glob("*.h")):
+        if is_filesystem_metadata(file_path):
+            continue
         with open(file_path, "r", encoding="utf-8") as f:
             lines = f.readlines()
         for i, line in enumerate(lines):
@@ -296,7 +317,7 @@ def get_folder_size(folder_path):
 
     folder = Path(folder_path)
     for file in folder.glob("**/*"):
-        if file.is_file():
+        if file.is_file() and not is_filesystem_metadata(file):
             total_size += file.stat().st_size
 
     return total_size
@@ -507,6 +528,8 @@ def update_license_file(app_name):
 def replace_component_guids_in_wxs():
     langs_dir = Path(sys.argv[0]).parent.joinpath("Package")
     for file_path in langs_dir.glob("**/*.wxs"):
+        if is_filesystem_metadata(file_path):
+            continue
         with open(file_path, "r", encoding="utf-8") as f:
             lines = f.readlines()
 
@@ -526,6 +549,9 @@ if __name__ == "__main__":
 
     app_name = args.app_name
     dist_dir = Path(sys.argv[0]).parent.joinpath(args.dist_dir).resolve()
+
+    purge_filesystem_metadata(Path(sys.argv[0]).parent)
+    purge_filesystem_metadata(dist_dir)
 
     if not prepare_resources():
         sys.exit(-1)

@@ -15,6 +15,7 @@ import {
   chooseVideoCodec,
   coalescePointerSample,
   initialPointerSample,
+  nativeScanoutFallbackFPS,
   type PointerSample,
   type SelectedVideoCodec,
 } from "./capabilities";
@@ -45,6 +46,10 @@ interface ServerInfo {
 interface Credentials {
   username: string;
   password: string;
+}
+
+interface OmniNativeScanoutBridge {
+  setActive(active: boolean): boolean;
 }
 
 const MAX_PASSWORD_LENGTH = 256;
@@ -103,6 +108,21 @@ let videoAckPending = false;
 let lastRemoteClipboard = "";
 let decoderRecoveryState: DecoderRecoveryState = initialDecoderRecoveryState();
 let firstDecoderError = "";
+let nativeScanoutActive = false;
+
+function setNativeScanoutActive(active: boolean): boolean {
+  nativeScanoutActive = active;
+  if (!authenticated) return false;
+  send(
+    Message.create({
+      misc: { option: { custom_fps: nativeScanoutFallbackFPS(active) } },
+    }),
+  );
+  return true;
+}
+
+(globalThis as typeof globalThis & { omniSubnetDeskNativeScanout?: OmniNativeScanoutBridge })
+  .omniSubnetDeskNativeScanout = { setActive: setNativeScanoutActive };
 
 function setStatus(message: string, error = false): void {
   statusElement.textContent = message;
@@ -463,7 +483,13 @@ function authenticate(username: string, password: string): void {
               ?.platform || navigator.platform || "Browser",
           my_platform: "Web",
           version: serverInfo.version,
-          video_ack_required: true,
+          // WebCodecs already bounds its decode queue and requests a fresh key
+          // frame when it falls behind. Per-frame acknowledgements serialize
+          // capture, encode, transport, and decode, which caps a LAN desktop
+          // well below the refresh rate even when every stage is individually
+          // fast enough. Keep the pipeline asynchronous and let the decoder's
+          // queue provide backpressure/drop recovery.
+          video_ack_required: false,
           session_id: 0n,
           lan_login: {
             access_username: username,
@@ -478,7 +504,7 @@ function authenticate(username: string, password: string): void {
                 : OptionMessage_BoolOption.Yes,
             show_remote_cursor: OptionMessage_BoolOption.No,
             image_quality: ImageQuality.Balanced,
-            custom_fps: 60,
+            custom_fps: nativeScanoutFallbackFPS(nativeScanoutActive),
             supported_decoding: {
               ability_vp9: selectedCodec.protocol === "vp9" ? 1 : 0,
               ability_h264: selectedCodec.protocol === "h264" ? 1 : 0,

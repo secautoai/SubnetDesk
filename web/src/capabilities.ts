@@ -26,6 +26,13 @@ export async function chooseVideoCodec(
   return undefined;
 }
 
+export function nativeScanoutFallbackFPS(active: boolean): number {
+  // The native HVF surface owns presentation while it is healthy. Keep one
+  // remote frame per second alive underneath it for input/clipboard transport
+  // and a quick fallback if the native producer stops advancing.
+  return active ? 1 : 60;
+}
+
 export interface PointerSample {
   clientX: number;
   clientY: number;

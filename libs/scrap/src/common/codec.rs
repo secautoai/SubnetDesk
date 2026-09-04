@@ -996,8 +996,32 @@ pub fn codec_thread_num(limit: usize) -> usize {
         info = format!("cpu loadavg: {}", avg.one);
         res = (((max as f64) - avg.one) * 0.5).round() as usize;
     }
+    res = normalize_codec_thread_num(res, max, memory as usize, limit);
+    // avoid frequent log
+    let log = match THREAD_LOG_TIME.lock().unwrap().clone() {
+        Some(instant) => instant.elapsed().as_secs() > 1,
+        None => true,
+    };
+    if log {
+        log::info!("cpu num: {max}, {info}, available memory: {memory}G, codec thread: {res}");
+        *THREAD_LOG_TIME.lock().unwrap() = Some(Instant::now());
+    }
+    res
+}
+
+fn normalize_codec_thread_num(mut res: usize, max: usize, memory: usize, limit: usize) -> usize {
     res = std::cmp::min(res, max / 2);
-    res = std::cmp::min(res, memory as usize / 2);
+    res = std::cmp::min(res, memory / 2);
+
+    // A single real-time AV1 worker tops out well below an interactive frame
+    // rate at 1920x1200 in Windows ARM guests. When the machine has four CPUs
+    // and enough available memory, reserve the same two-worker floor used by
+    // modern desktop streaming clients. The existing half-CPU and memory caps
+    // still protect smaller guests.
+    if max >= 4 && memory >= 4 && limit >= 2 {
+        res = std::cmp::max(res, 2);
+    }
+
     //  Use common thread count
     res = match res {
         _ if res >= 64 => 64,
@@ -1017,17 +1041,25 @@ pub fn codec_thread_num(limit: usize) -> usize {
     // libaom: MAX_NUM_THREADS = 64
     // libvpx: MAX_NUM_THREADS = 64
     // ffmpeg: MAX_AUTO_THREADS = 16
-    res = std::cmp::min(res, limit);
-    // avoid frequent log
-    let log = match THREAD_LOG_TIME.lock().unwrap().clone() {
-        Some(instant) => instant.elapsed().as_secs() > 1,
-        None => true,
-    };
-    if log {
-        log::info!("cpu num: {max}, {info}, available memory: {memory}G, codec thread: {res}");
-        *THREAD_LOG_TIME.lock().unwrap() = Some(Instant::now());
+    std::cmp::min(res, limit)
+}
+
+#[cfg(test)]
+mod codec_thread_tests {
+    use super::normalize_codec_thread_num;
+
+    #[test]
+    fn interactive_windows_sized_guest_keeps_two_codec_threads() {
+        assert_eq!(normalize_codec_thread_num(1, 4, 4, 64), 2);
+        assert_eq!(normalize_codec_thread_num(0, 8, 8, 64), 2);
     }
-    res
+
+    #[test]
+    fn codec_thread_floor_respects_small_guests_and_caller_limit() {
+        assert_eq!(normalize_codec_thread_num(1, 2, 4, 64), 1);
+        assert_eq!(normalize_codec_thread_num(1, 4, 3, 64), 1);
+        assert_eq!(normalize_codec_thread_num(4, 8, 8, 1), 1);
+    }
 }
 
 fn disable_av1() -> bool {

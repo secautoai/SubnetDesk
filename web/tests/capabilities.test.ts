@@ -3,6 +3,7 @@ import {
   chooseVideoCodec,
   coalescePointerSample,
   initialPointerSample,
+  nativeScanoutFallbackFPS,
   type CodecSupportProbe,
 } from "../src/capabilities";
 
@@ -28,6 +29,13 @@ describe("browser capability negotiation", () => {
       codec: "av01.0.04M.08",
       protocol: "av1",
     });
+  });
+});
+
+describe("native HVF scanout fallback", () => {
+  test("throttles hidden video while preserving a live fallback stream", () => {
+    expect(nativeScanoutFallbackFPS(true)).toBe(1);
+    expect(nativeScanoutFallbackFPS(false)).toBe(60);
   });
 });
 
