@@ -190,7 +190,9 @@ impl VideoQoS {
         }
         if let Some(user) = self.users.get_mut(&id) {
             user.custom_fps = Some(fps);
+            user.delay.fps = Some(fps);
         }
+        self.adjust_fps();
     }
 
     pub fn user_auto_adjust_fps(&mut self, id: i32, fps: u32) {
@@ -415,19 +417,19 @@ impl VideoQoS {
     // Adjust fps based on network delay and user response time
     fn adjust_fps(&mut self) {
         let highest_fps = self.highest_fps();
-        // Get minimum fps from all users
+        // Get minimum fps from all users, honoring explicit custom_fps above INIT_FPS
         let mut fps = self
             .users
             .iter()
-            .map(|u| u.1.delay.fps.unwrap_or(INIT_FPS))
+            .map(|u| u.1.delay.fps.unwrap_or_else(|| u.1.custom_fps.unwrap_or(INIT_FPS)))
             .min()
             .unwrap_or(INIT_FPS);
 
-        // Keep startup bounded by the LAN profile, while respecting a lower
-        // explicit/decoder-provided frame limit from `highest_fps` below.
+        // Keep startup bounded by INIT_FPS unless connected clients explicitly requested > INIT_FPS.
+        let startup_cap = INIT_FPS.max(highest_fps);
         if self.new_user_instant.elapsed().as_secs() < 1 {
-            if fps > INIT_FPS {
-                fps = INIT_FPS;
+            if fps > startup_cap {
+                fps = startup_cap;
             }
         }
 
@@ -525,5 +527,27 @@ mod tests {
         qos.user_network_delay(1, 10);
 
         assert_eq!(qos.fps(), 30);
+    }
+
+    #[test]
+    fn custom_120_fps_is_honored_immediately_during_startup() {
+        let mut qos = VideoQoS::default();
+        qos.on_connection_open(1);
+
+        qos.user_custom_fps(1, 120);
+        assert_eq!(qos.highest_fps(), 120);
+        assert_eq!(qos.fps(), 120);
+
+        qos.update_display_data("display0", 1);
+        assert_eq!(qos.fps(), 120);
+
+        qos.user_network_delay(1, 10);
+        assert_eq!(qos.fps(), 120);
+
+        qos.user_custom_fps(1, 60);
+        assert_eq!(qos.fps(), 60);
+
+        qos.user_custom_fps(1, 120);
+        assert_eq!(qos.fps(), 120);
     }
 }

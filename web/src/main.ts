@@ -13,6 +13,7 @@ import {
 import { LanCryptoSession } from "./crypto";
 import {
   chooseVideoCodec,
+  clampTargetFPS,
   coalescePointerSample,
   initialPointerSample,
   nativeScanoutFallbackFPS,
@@ -110,19 +111,50 @@ let decoderRecoveryState: DecoderRecoveryState = initialDecoderRecoveryState();
 let firstDecoderError = "";
 let nativeScanoutActive = false;
 
+function readConfiguredTargetFPS(): number {
+  const raw = (globalThis as typeof globalThis & { __OMNI_TARGET_FPS__?: unknown }).__OMNI_TARGET_FPS__;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return clampTargetFPS(raw);
+  }
+  return 120;
+}
+
+let targetFps = readConfiguredTargetFPS();
+
+function sendTargetFPS(): void {
+  if (!authenticated) return;
+  send(
+    Message.create({
+      misc: { option: { custom_fps: nativeScanoutFallbackFPS(nativeScanoutActive, targetFps) } },
+    }),
+  );
+}
+
 function setNativeScanoutActive(active: boolean): boolean {
   nativeScanoutActive = active;
   if (!authenticated) return false;
-  send(
-    Message.create({
-      misc: { option: { custom_fps: nativeScanoutFallbackFPS(active) } },
-    }),
-  );
+  sendTargetFPS();
   return true;
 }
 
-(globalThis as typeof globalThis & { omniSubnetDeskNativeScanout?: OmniNativeScanoutBridge })
-  .omniSubnetDeskNativeScanout = { setActive: setNativeScanoutActive };
+function setTargetFPS(fps: number): number {
+  targetFps = clampTargetFPS(fps);
+  (globalThis as typeof globalThis & { __OMNI_TARGET_FPS__?: number }).__OMNI_TARGET_FPS__ = targetFps;
+  sendTargetFPS();
+  return targetFps;
+}
+
+(
+  globalThis as typeof globalThis & {
+    omniSubnetDeskNativeScanout?: OmniNativeScanoutBridge;
+    omniSubnetDeskSetTargetFPS?: (fps: number) => number;
+  }
+).omniSubnetDeskNativeScanout = { setActive: setNativeScanoutActive };
+(
+  globalThis as typeof globalThis & {
+    omniSubnetDeskSetTargetFPS?: (fps: number) => number;
+  }
+).omniSubnetDeskSetTargetFPS = setTargetFPS;
 
 function setStatus(message: string, error = false): void {
   statusElement.textContent = message;
@@ -466,6 +498,7 @@ function configureDecoder(peer: PeerInfo, recovering = false): void {
 
 function authenticate(username: string, password: string): void {
   if (!selectedCodec) throw new Error(t("noCodec"));
+  targetFps = readConfiguredTargetFPS();
   const prefer =
     selectedCodec.protocol === "h264"
       ? SupportedDecoding_PreferCodec.H264
@@ -504,7 +537,7 @@ function authenticate(username: string, password: string): void {
                 : OptionMessage_BoolOption.Yes,
             show_remote_cursor: OptionMessage_BoolOption.No,
             image_quality: ImageQuality.Balanced,
-            custom_fps: nativeScanoutFallbackFPS(nativeScanoutActive),
+            custom_fps: nativeScanoutFallbackFPS(nativeScanoutActive, targetFps),
             supported_decoding: {
               ability_vp9: selectedCodec.protocol === "vp9" ? 1 : 0,
               ability_h264: selectedCodec.protocol === "h264" ? 1 : 0,
